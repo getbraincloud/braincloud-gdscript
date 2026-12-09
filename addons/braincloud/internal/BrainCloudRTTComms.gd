@@ -81,6 +81,13 @@ func disconnect_ws() -> void:
 		_ws.close()
 	_state = _State.DISCONNECTED
 	_connection_id = ""
+	_direct_disconnected()
+
+# The server drops the network report with the connection; an attempt in progress can't report
+func _direct_disconnected() -> void:
+	if _client_ref._direct_probe != null:
+		_client_ref._direct_probe.on_rtt_disconnected()
+		_client_ref._direct_connector.on_rtt_disconnected()
 
 func is_ws_connected() -> bool:
 	return _state == _State.CONNECTED
@@ -130,6 +137,7 @@ func _process(delta: float) -> void:
 			var waited := Time.get_ticks_msec() - _handshake_sent_ms
 			print("[RTTComms] RTT CONNECT was not answered within %dms - giving up" % waited)
 			_state = _State.DISCONNECTED
+			_direct_disconnected()
 			_ws.close()
 			connect_result.emit({"status": 900, "reason_code": 0,
 				"status_message": "RTT handshake timed out: socket opened but the server did not answer CONNECT within %dms" % waited})
@@ -145,6 +153,8 @@ func _process(delta: float) -> void:
 	elif ws_state == WebSocketPeer.STATE_CLOSED:
 		if _state != _State.DISCONNECTED:
 			_state = _State.DISCONNECTED
+			# Before the callbacks, which may turn direct connect off: the report is already gone
+			_direct_disconnected()
 			if _connection_id.is_empty():
 				var close_code := _ws.get_close_code()
 				var close_reason := _ws.get_close_reason()
@@ -189,10 +199,16 @@ func _on_recv(text: String) -> void:
 		_heart_beat_seconds = hb
 		_heart_beat_timer = 0.0
 		_state = _State.CONNECTED
+		if _client_ref._direct_probe != null:
+			_client_ref._direct_probe.on_rtt_connected()
 		var handshake_ms := Time.get_ticks_msec() - _handshake_sent_ms if _handshake_sent_ms > 0 else 0
 		print("[RTTComms] RTT connected: cxId=%s heartbeat=%ds (handshake took %dms)"
 			% [_connection_id, _heart_beat_seconds, handshake_ms])
 		connect_result.emit({"status": 200, "data": data})
+		return
+
+	# Direct connect events go to the library first; peers' addresses never reach the game
+	if _client_ref._direct_connector != null and _client_ref._direct_connector.filter_event(msg):
 		return
 
 	if service in _event_callbacks:

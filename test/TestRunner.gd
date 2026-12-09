@@ -31,6 +31,8 @@ const TEST_FILES := [
 	"res://test/lobby_test.gd",
 	"res://test/rtt_test.gd",
 	"res://test/relay_test.gd",
+	"res://test/direct_test.gd",
+	"res://test/direct_connect_test.gd",
 	"res://test/presence_test.gd",
 	"res://test/push_notification_test.gd",
 	"res://test/match_making_test.gd",

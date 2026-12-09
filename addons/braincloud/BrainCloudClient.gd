@@ -19,6 +19,8 @@ var comms: BrainCloudComms:
 
 var _rtt_comms: BrainCloudRTTComms = null
 var _relay_comms: BrainCloudRelayComms = null
+var _direct_probe: BrainCloudDirectNatProbe = null
+var _direct_connector: BrainCloudDirectConnector = null
 
 # Services
 var authentication_service: BrainCloudAuthentication = null
@@ -71,6 +73,9 @@ func _ready() -> void:
 func _init_services() -> void:
 	_comms = BrainCloudComms.new(self)
 	add_child(_comms)
+
+	_direct_probe = BrainCloudDirectNatProbe.new(self)
+	_direct_connector = BrainCloudDirectConnector.new(self, _direct_probe)
 
 	_rtt_comms = BrainCloudRTTComms.new(self)
 	add_child(_rtt_comms)

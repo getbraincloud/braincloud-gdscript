@@ -178,6 +178,42 @@ var payload = "hello".to_utf8_buffer()
 brainCloud.relay_service.send(payload, BrainCloudRelay.TO_ALL_PLAYERS, true, true, BrainCloudRelay.CHANNEL_HIGH_PRIORITY_1)
 ```
 
+Or connect straight from the lobby's `ROOM_READY` event, whatever kind of server it launched:
+
+```gdscript
+func _on_lobby_event(msg: Dictionary) -> void:
+    if msg.operation == "ROOM_READY":
+        await brainCloud.relay_service.connect_from_room_ready("udp", false, msg,
+            func(_r): print("Connected via ", brainCloud.relay_service.get_connection_type()),
+            func(r): print("Relay failed: ", r.status_message))
+```
+
+### Direct connect
+
+Players in a small relay lobby can connect peer to peer instead of through a relay server. Turn it on
+once after initializing; while on, each RTT connection tests the network (STUN) and reports it to
+brainCloud. A lobby whose type allows direct connect, and whose members can all connect, then tries it;
+its `ROOM_READY` has `connectData.type == "direct"` and `connect_from_room_ready` connects peer to peer.
+Otherwise the lobby uses its relay server as usual. Sending, callbacks and `end_match` work the same.
+
+```gdscript
+brainCloud.relay_service.enable_direct_connect(true)
+# Optional: progress for a loading screen or HUD, as DIRECT_STATUS system messages
+brainCloud.relay_service.enable_direct_status(true)
+```
+
+- Desktop. iOS and Android are not tested yet. Off on the web (browsers have no UDP).
+- Direct connect shares IP addresses within the lobby. Turning it off withdraws the report.
+- Local-network addresses are offered so players behind one router can connect; off by default on iOS
+  (`set_direct_connect_local_addresses`), where offering them may prompt for local network access.
+- `resume_direct()` retries peers lost to silence. A player that left mid-match can connect `"direct"`
+  to the same lobby again within 60 seconds (`get_resumable_direct_lobby_id()`).
+
+**Encryption.** Direct traffic is always authenticated (`hmac-sha256`). To encrypt it too
+(`chacha20-poly1305`), copy `extras/direct-encryption/DirectChaCha20Poly1305.gd` into
+`addons/braincloud/internal/direct/`. It is opt-in because encryption software can be subject to
+export controls; check what applies to your game before shipping it.
+
 ---
 
 ## Manual Initialisation
