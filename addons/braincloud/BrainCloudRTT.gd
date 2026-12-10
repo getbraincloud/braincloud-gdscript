@@ -33,6 +33,9 @@ func enable_rtt(connection_type: String, success_cb: Callable, failure_cb: Calla
 		return
 
 	var data: Dictionary = result.get("data", {})
+	# Present only when direct connect is available to this app
+	if _client_ref._direct_probe != null:
+		_client_ref._direct_probe.set_stun_section(data.get("stun"))
 	var endpoints: Array = data.get("endpoints", [])
 	var auth: Dictionary = data.get("auth", {})
 	# 1st choice: websocket + ssl, 2nd: websocket (no ssl). Matches the cpp/dart SDKs'

@@ -77,6 +77,20 @@ var _ordered_pending: Dictionary = {}  # counter_key(String) -> Array[{packet_id
 var _udp_connect_resend_timer: float = 0.0
 var _last_recv_time_ms: int = 0
 
+# Direct connect: the mesh stands in for the relay server
+const _DIRECT_STATUS_CHECK_MS := 100
+const _DIRECT_STATUS_REFRESH_MS := 1000
+var _mesh: BrainCloudDirectMesh = null
+var _closing_mesh: BrainCloudDirectMesh = null
+var _mesh_events: Array = []
+var _resume_ticket = null
+var _resume_ticket_at_ms := 0
+var _resume_keep_mapping_ms := 0
+var _direct_status_enabled := false
+var _last_direct_status_key := ""
+var _last_direct_status_check_ms := 0
+var _last_direct_status_fire_ms := 0
+
 func _init(client_ref: BrainCloudClient) -> void:
 	_client_ref = client_ref
 
@@ -85,6 +99,12 @@ func _init(client_ref: BrainCloudClient) -> void:
 ## @param protocol "ws" | "wss" | "tcp" | "udp" (case-insensitive). Anything else falls
 ##        back to plain WebSocket. use_ssl only applies to the ws/wss transport.
 func connect_relay(host: String, port: int, use_ssl: bool, lobby_id: String, passcode: String, protocol: String = "ws") -> void:
+	if protocol.to_lower() == "direct":
+		_connect_direct(lobby_id)
+		return
+	if _mesh != null:
+		_mesh.send_disconnect()
+		_cleanup_mesh()
 	_lobby_id = lobby_id
 	_passcode = passcode
 	_state = _State.CONNECTING
@@ -113,6 +133,9 @@ func connect_relay(host: String, port: int, use_ssl: bool, lobby_id: String, pas
 		_fail_connect("Relay %s connect failed: %d" % [_transport_kind.to_upper(), err])
 
 func disconnect_relay() -> void:
+	if _mesh != null:
+		_mesh.send_disconnect()
+		_cleanup_mesh()
 	if _transport: _transport.close()
 	_state = _State.DISCONNECTED
 	_ping_ms = -1
@@ -141,12 +164,28 @@ func deregister_relay_callback() -> void:
 
 func register_system_callback(cb: Callable) -> void:
 	_system_callback = cb
+	# Resend the current DIRECT_STATUS next update
+	_last_direct_status_key = ""
 
 func deregister_system_callback() -> void:
 	_system_callback = Callable()
 
 func end_match(json_payload: Dictionary) -> void:
 	if _state != _State.CONNECTED:
+		return
+	if _mesh != null:
+		# The mesh raises END_MATCH locally too, as the relay echoes it
+		var refusal := _mesh.end_match(json_payload, Time.get_ticks_msec())
+		if refusal.begins_with(BrainCloudDirectMesh.END_MATCH_TOO_BIG):
+			_mesh.send_disconnect()
+			_cleanup_mesh()
+			_state = _State.DISCONNECTED
+			print("[RelayComms] EndMatch not sent: " + refusal)
+			if _system_callback.is_valid():
+				_system_callback.call({"op": "DISCONNECT"})
+		elif not refusal.is_empty():
+			# Ignored, as the relay ignores END_MATCH from a non-owner
+			_client_ref.log("Relay: EndMatch ignored: " + refusal)
 		return
 	var body := PackedByteArray([CL2RS_ENDMATCH]) + JSON.stringify(json_payload).to_utf8_buffer()
 	_send_with_size_prefix(body)
@@ -165,6 +204,18 @@ func send_relay(data: PackedByteArray, to_net_id: int, reliable: bool, ordered: 
 ## net id first.
 func send_relay_to_mask(data: PackedByteArray, player_mask: int, reliable: bool, ordered: bool, channel: int) -> void:
 	if _state != _State.CONNECTED:
+		return
+	if _mesh != null:
+		if data.size() > BrainCloudDirectMesh.MAX_PACKET_LENGTH - BrainCloudDirectMesh.RELAY_HEADER_LENGTH:
+			# Tell the other players this one is leaving, rather than let them time it out
+			_mesh.send_disconnect()
+			_cleanup_mesh()
+			_state = _State.DISCONNECTED
+			print("[RelayComms] Relay Error: Packet is too big %d > max %d" % [data.size(), BrainCloudDirectMesh.MAX_PACKET_LENGTH - BrainCloudDirectMesh.RELAY_HEADER_LENGTH])
+			if _system_callback.is_valid():
+				_system_callback.call({"op": "DISCONNECT"})
+			return
+		_mesh.send_relay(data, player_mask, reliable, ordered, channel, Time.get_ticks_msec())
 		return
 
 	# rh: bit15=reliable, bit14=ordered, bits13-12=channel, bits11-0=packetId
@@ -213,6 +264,8 @@ func send_relay_to_mask(data: PackedByteArray, player_mask: int, reliable: bool,
 		}
 
 func _process(delta: float) -> void:
+	_update_direct(Time.get_ticks_msec())
+
 	if not _pending_emit.is_empty():
 		var resp := _pending_emit
 		_pending_emit = {}
@@ -505,3 +558,213 @@ func _register_net_id(cx_id: String, net_id: int) -> void:
 		return
 	_cx_to_net_id[cx_id] = net_id
 	_net_id_to_cx[net_id] = cx_id
+
+# ── Direct connect ──────────────────────────────────────────────────────────
+
+## "ws", "tcp", "udp" or "direct" while connecting or connected; "invalid" otherwise.
+func get_connection_type() -> String:
+	if _mesh != null:
+		return "direct"
+	if _transport != null and (_state == _State.CONNECTING or _state == _State.HANDSHAKE or _state == _State.CONNECTED):
+		return _transport_kind
+	return "invalid"
+
+func is_direct() -> bool:
+	return _mesh != null
+
+## The running direct mesh, or null.
+func get_mesh() -> BrainCloudDirectMesh:
+	return _mesh
+
+# Takes over the socket, keys and peers of the lobby's direct connect attempt (or a left match); no server
+func _connect_direct(lobby_id: String) -> void:
+	# Connecting again to a lobby whose direct connection is open: it carries on
+	if _mesh != null and _mesh.lobby_id == lobby_id and _state == _State.CONNECTED:
+		_pending_emit = {"status": 200, "data": {"op": "CONNECT", "cxId": _mesh.my_cx_id, "netId": _net_id, "ownerCxId": _mesh.owner_cx_id}}
+		return
+	if _mesh != null:
+		# Peers have heard from it: tell them it's leaving rather than let them time it out
+		_mesh.send_disconnect()
+		_mesh.close_now()
+		_mesh = null
+	if _transport != null:
+		_transport.close()
+		_transport = null
+	_lobby_id = lobby_id
+	_passcode = ""
+	_net_id = -1
+	_pending_emit = {}
+	_mesh_events = []
+	_cx_to_net_id.clear()
+	_net_id_to_cx.clear()
+	_ping_ms = -1
+
+	var connection = _client_ref._direct_connector.take_connection(lobby_id)
+	if connection == null and _resume_ticket != null and _resume_ticket.lobby_id == lobby_id:
+		# Resume a left match: own socket and keys, no new attempt
+		connection = _resume_ticket
+		_resume_ticket = null
+	else:
+		_discard_resume_ticket()
+	if connection == null:
+		_fail_connect("Relay: no direct connection for lobby %s: the lobby's direct connect attempt did not succeed, its ROOM_READY has not arrived, or the connection was already used" % (lobby_id if not lobby_id.is_empty() else "(none)"))
+		return
+	_transport_kind = "direct"
+	_state = _State.HANDSHAKE
+	_mesh = BrainCloudDirectMesh.new(connection, _client_ref._rtt_comms.get_connection_id(),
+		func(msg: Dictionary) -> void: _mesh_events.append({"system": msg}),
+		func(net_id: int, packet: PackedByteArray) -> void: _mesh_events.append({"relay": net_id, "data": packet.slice(BrainCloudDirectMesh.RELAY_HEADER_LENGTH)}),
+		_client_ref)
+	_mesh.ping_interval_ms = int(_ping_interval * 1000.0)
+	_mesh.start(Time.get_ticks_msec())
+
+## Retries peers lost to silence with this match's keys. False outside a running direct match.
+func resume_direct() -> bool:
+	return _mesh != null and _mesh.resume(Time.get_ticks_msec())
+
+## Lobby of a resumable left match, or "".
+func get_resumable_direct_lobby_id() -> String:
+	return _resume_ticket.lobby_id if _resume_ticket != null else ""
+
+func _cleanup_mesh() -> void:
+	var mesh := _mesh
+	if mesh == null:
+		return
+	_mesh = null
+	_mesh_events = []
+	# If the match just ended, update finishes delivering END_MATCH
+	if _closing_mesh != null:
+		_closing_mesh.close_now()
+		_closing_mesh = null
+	# Mid-match: keep what a resume needs
+	if mesh.close(Time.get_ticks_msec(), true):
+		_closing_mesh = mesh
+	else:
+		_keep_resume_ticket(mesh)
+
+func _keep_resume_ticket(mesh: BrainCloudDirectMesh) -> void:
+	if mesh.resume_ticket == null:
+		return
+	_discard_resume_ticket()
+	_resume_ticket = mesh.resume_ticket
+	_resume_ticket_at_ms = Time.get_ticks_msec()
+	_resume_keep_mapping_ms = _resume_ticket_at_ms
+
+func _discard_resume_ticket() -> void:
+	if _resume_ticket == null:
+		return
+	_resume_ticket.udp.close()
+	_resume_ticket.session.clear()
+	_resume_ticket = null
+
+func _update_direct(now: int) -> void:
+	if _client_ref._direct_probe != null:
+		_client_ref._direct_probe.update()
+		_client_ref._direct_connector.update()
+	_update_direct_status(now)
+	# A direct connection that has ended, still delivering END_MATCH
+	if _closing_mesh != null and not _closing_mesh.update_closing(now):
+		_keep_resume_ticket(_closing_mesh)
+		_closing_mesh = null
+	if _resume_ticket != null and now - _resume_ticket_at_ms > BrainCloudDirectMesh.RESUME_WINDOW_MS:
+		_discard_resume_ticket()
+	if _resume_ticket != null and now - _resume_keep_mapping_ms >= BrainCloudDirectConnector.KEEP_MAPPING_MS:
+		# Keeps the kept socket's router mapping open while resumable
+		_resume_keep_mapping_ms = now
+		for peer in _resume_ticket.peers:
+			BrainCloudDirectMesh.send_keep_mapping(_resume_ticket.udp, peer.address)
+	if _mesh == null:
+		return
+	_mesh.update(now)
+	if _mesh == null:
+		return
+	var rt := _mesh.round_trip_ms()
+	if rt >= 0:
+		_ping_ms = mini(999, rt)
+	_fire_mesh_events()
+
+# Fired in order, so a peer's CONNECT reaches the game before its data
+func _fire_mesh_events() -> void:
+	while not _mesh_events.is_empty():
+		var e: Dictionary = _mesh_events.pop_front()
+		if e.has("relay"):
+			if _relay_callback.is_valid():
+				_relay_callback.call(e.relay, e.data)
+			continue
+		var msg: Dictionary = e.system
+		var op: String = msg.get("op", "")
+		if op == "CONNECT" and _mesh != null and msg.get("cxId", "") == _mesh.my_cx_id:
+			_net_id = msg.get("netId", -1)
+			_register_net_id(msg.cxId, _net_id)
+			if _state != _State.CONNECTED:
+				_state = _State.CONNECTED
+				connect_result.emit({"status": 200, "data": msg})
+			continue
+		if op == "CONNECT":
+			_register_net_id(msg.get("cxId", ""), msg.get("netId", -1))
+		if _system_callback.is_valid():
+			_system_callback.call(msg)
+		if op == "END_MATCH" and _mesh != null:
+			_cleanup_mesh()
+			_state = _State.DISCONNECTED
+			return
+
+# ── DIRECT_STATUS ───────────────────────────────────────────────────────────
+
+func set_direct_status_enabled(enabled: bool) -> void:
+	_direct_status_enabled = enabled
+	_last_direct_status_key = ""
+
+func is_direct_status_enabled() -> bool:
+	return _direct_status_enabled
+
+## Snapshot for DIRECT_STATUS; never holds addresses.
+func build_direct_status(now: int = -1) -> Dictionary:
+	if now < 0:
+		now = Time.get_ticks_msec()
+	var probe: BrainCloudDirectNatProbe = _client_ref._direct_probe
+	var status := {"op": "DIRECT_STATUS", "enabled": probe != null and probe.enabled,
+		"networkTest": probe.state if probe != null else "None", "udp": false, "stage": "None", "msLeft": -1}
+	if probe != null and not probe.last_report.is_empty():
+		status.natMapping = probe.last_report.mapping
+		status.udp = probe.last_report.udp == true
+	var peers := []
+	if _mesh != null:
+		status.stage = "Connected"
+		status.lobbyId = _mesh.lobby_id
+		status.lastEvent = _mesh.last_note
+		peers = _mesh.peer_statuses(now)
+	else:
+		var c: BrainCloudDirectConnector = _client_ref._direct_connector
+		if c != null:
+			status.stage = "Reached" if c.state == BrainCloudDirectConnector.CONNECTED else c.state
+			status.lobbyId = c.lobby_id
+			status.lastEvent = c.last_note
+			status.msLeft = c.ms_left()
+			for p in c.peers.values():
+				peers.append({"cxId": p.cx_id, "netId": p.net_id, "state": "reached" if p.reached else "punching",
+					"rttMs": p.round_trip_ms if p.reached else -1, "silentMs": -1})
+			peers.sort_custom(func(a, b): return a.netId < b.netId)
+	for p in peers:
+		p.profileId = BrainCloudDirectMesh.profile_id_of(p.cxId)
+	status.peers = peers
+	return status
+
+# DIRECT_STATUS on change, or each second while timers move
+func _update_direct_status(now: int) -> void:
+	if not _system_callback.is_valid() or not _direct_status_enabled:
+		return
+	if not _last_direct_status_key.is_empty() and now - _last_direct_status_check_ms < _DIRECT_STATUS_CHECK_MS:
+		return
+	_last_direct_status_check_ms = now
+	var s := build_direct_status(now)
+	var parts := [str(s.enabled), s.networkTest, str(s.get("natMapping", "")), str(s.udp), s.stage, str(s.get("lobbyId", "")), str(s.get("lastEvent", ""))]
+	for p in s.peers:
+		parts.append("%d:%s" % [p.netId, p.state])
+	var key := "|".join(parts)
+	var timed: bool = s.stage == "Gathering" or s.stage == "Punching" or s.stage == "Connected"
+	if key == _last_direct_status_key and not (timed and now - _last_direct_status_fire_ms >= _DIRECT_STATUS_REFRESH_MS):
+		return
+	_last_direct_status_key = key
+	_last_direct_status_fire_ms = now
+	_system_callback.call(s)
