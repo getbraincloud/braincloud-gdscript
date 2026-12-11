@@ -86,6 +86,7 @@ func login() -> void:
 	_redirect_uri = "http://localhost:%d/oauth/callback" % _REDIRECT_PORT
 
 	_oauth_server = BrainCloudOAuthServer.new()
+	_oauth_server.portal_url = BrainCloudBuilderApi.portal_host(_base_host)
 	_oauth_server.code_received.connect(_on_code_received)
 	_oauth_server.login_error.connect(_on_login_error)
 	if not _oauth_server.start(_REDIRECT_PORT):
