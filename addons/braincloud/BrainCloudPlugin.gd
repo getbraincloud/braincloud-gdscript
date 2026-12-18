@@ -1456,9 +1456,10 @@ func _ensure_gitignore() -> void:
 			missing.append("/" + rel)
 	if missing.is_empty():
 		return
+	var eol := "\r\n" if content.contains("\r\n") else "\n"  # match the file's line endings
 	if content.length() > 0 and not content.ends_with("\n"):
-		content += "\n"
-	content += "# brainCloud app config (generated)\n" + "\n".join(PackedStringArray(missing)) + "\n"
+		content += eol
+	content += "# brainCloud app config (generated)" + eol + eol.join(PackedStringArray(missing)) + eol
 	_store_text(path, content)
 
 

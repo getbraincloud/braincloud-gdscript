@@ -18,6 +18,10 @@ func _settled(bc: BCTest, get_state: Callable, seconds: float) -> bool:
 func test_report_and_withdraw(bc: BCTest) -> void:
 	bc.begin_test("direct_connect_report_after_rtt_connects_and_withdraw_when_turned_off")
 	var client: BrainCloudClient = bc.bc_wrapper.braincloud_client
+	# Direct connect is only deployed on internal for now
+	if not client._comms.get_server_url().contains("//api.internal.braincloudservers.com"):
+		bc.expect_true(true, "skipping — direct connect is only on internal for now")
+		return
 	var relay := bc.bc_wrapper.relay_service
 	var probe := client._direct_probe
 	relay.enable_direct_connect(true)
